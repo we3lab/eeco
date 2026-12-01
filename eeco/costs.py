@@ -1430,25 +1430,9 @@ def get_converted_consumption_data(
                         "exports": (np.maximum(-converted_consumption, 0)),
                     }
                 else:
-                    # clip negative consumption unless declared non-negative
-                    data = consumption_data_dict[utility]
-                    if ut.check_cvx_type(data):
-                        nonneg = data.is_nonneg()
-                    elif isinstance(data, pyo.Var):
-                        nonneg = all(v.has_lb() and v.lb >= 0 for v in data.values())
-                    else:  # other Pyomo types have no declared sign
-                        nonneg = False
-
-                    imports = converted_consumption
-                    if not nonneg:
-                        imports, model = ut.max_pos(
-                            converted_consumption,
-                            model=model,
-                            varstr=utility + "_imports",
-                        )
                     consumption_data_dict[utility] = {
-                        "imports": imports,
-                        "exports": np.zeros(get_charge_array_length(imports)),
+                        "imports": converted_consumption,
+                        "exports": converted_consumption,
                     }
             else:
                 raise NotImplementedError(

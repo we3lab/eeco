@@ -1918,22 +1918,31 @@ def test_calculate_cost_np(
             260,
             False,
         ),
-        # energy charge with charge limit and time-varying consumption estimate
+        # energy charge with charge limit and time-varying consumption estimate,
+        # with cp.Parameter charge arrays to check tiers are masked
         (
             {
-                "electric_energy_all-day_2024-07-10_2024-07-10_0": np.concatenate(
-                    [
-                        np.ones(64) * 0.05,
-                        np.ones(20) * 0.1,
-                        np.ones(12) * 0.05,
-                    ]
+                "electric_energy_all-day_2024-07-10_2024-07-10_0": cp.Parameter(
+                    96,
+                    nonneg=True,
+                    value=np.concatenate(
+                        [
+                            np.ones(64) * 0.05,
+                            np.ones(20) * 0.1,
+                            np.ones(12) * 0.05,
+                        ]
+                    ),
                 ),
-                "electric_energy_all-day_2024-07-10_2024-07-10_100": np.concatenate(
-                    [
-                        np.ones(64) * 0.1,
-                        np.ones(20) * 0.15,
-                        np.ones(12) * 0.1,
-                    ]
+                "electric_energy_all-day_2024-07-10_2024-07-10_100": cp.Parameter(
+                    96,
+                    nonneg=True,
+                    value=np.concatenate(
+                        [
+                            np.ones(64) * 0.1,
+                            np.ones(20) * 0.15,
+                            np.ones(12) * 0.1,
+                        ]
+                    ),
                 ),
             },
             {ELECTRIC: np.ones(96) * 100, GAS: np.ones(96)},
