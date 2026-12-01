@@ -61,7 +61,7 @@ For example, using `billing_pge.csv`:
     # this is just synthetic data, but a real estimate from the facility historical data should be used
     consumption_estimate={"gas": sum(np.ones(num_timesteps)), "electric": sum(np.ones(num_timesteps) * 100)}
 
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         prev_consumption_dict=prev_consumption_dict,
@@ -105,14 +105,14 @@ Here are examples of each method in code, assuming that tariff data has already 
     consumption_data_dict = {"electric": cp.Variable(num_timesteps), "gas": cp.Variable(num_timesteps)}
 
     # `consumptione_estimate` as a dict of floats and/or arrays
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         consumption_estimate={"gas": np.ones(num_timesteps), "electric": sum(np.ones(num_timesteps) * 100)}
     )
 
     # `consumptione_estimate` as an array
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         consumption_estimate=np.ones(num_timesteps),
@@ -120,7 +120,7 @@ Here are examples of each method in code, assuming that tariff data has already 
     )
 
     # `consumptione_estimate` as a float or int
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         consumption_estimate=sum(np.ones(num_timesteps) * 100),
@@ -190,7 +190,7 @@ How to Use `decomposition_type`
 The `decomposition_type` parameter allows you to decompose consumption data into positive (imports) and negative (exports) components. This is useful when you have export charges or credits in your rate structure.
 Options include:
 
-- Default `None`: No decomposition, consumption treated as imports only.
+- Default `None`: No decomposition, consumption treated as imports only. With CVXPY or Pyomo, negative consumption is billed as 0 with no export credit.
 - `"binary_big_M"`: Uses binary variable with Big-M constraints. Creates a MILP requiring a MIP solver (e.g., SCIP, Gurobi). Supported for both CVXPY and Pyomo.
 - `"linear"`: Plain LP split into non-negative imports and exports (`net = imports - exports`) with no magnitude constraint, `abs()`, or binaries. Supported for both CVXPY and Pyomo and needs no MIP or NLP solver. This is the recommended option when the export charge is at most the energy charge and demand charges are non-negative, because importing and exporting in the same period then never lowers the cost. If those conditions do not hold, `calculate_cost` warns, since the solver could import and export simultaneously (arbitrage).
 - `"absolute_value"`: Uses absolute value constraints. Creates a nonlinear problem for Pyomo. **Not supported for CVXPY** (not DCP-compliant).
@@ -299,7 +299,7 @@ For example, to change "gas" to "ng" in all the variable names:
     # this is just a CVXPY variable, but a user would provide constraints to the optimization problem
     consumption_data_dict = {"electric": cp.Variable(num_timesteps), "gas": cp.Variable(num_timesteps)}
 
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         varstr_alias_func=custom_varstr_alias_func,
