@@ -61,7 +61,7 @@ For example, using `billing_pge.csv`:
     # this is just synthetic data, but a real estimate from the facility historical data should be used
     consumption_estimate={"gas": sum(np.ones(num_timesteps)), "electric": sum(np.ones(num_timesteps) * 100)}
 
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         prev_consumption_dict=prev_consumption_dict,
@@ -105,14 +105,14 @@ Here are examples of each method in code, assuming that tariff data has already 
     consumption_data_dict = {"electric": cp.Variable(num_timesteps), "gas": cp.Variable(num_timesteps)}
 
     # `consumptione_estimate` as a dict of floats and/or arrays
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         consumption_estimate={"gas": np.ones(num_timesteps), "electric": sum(np.ones(num_timesteps) * 100)}
     )
 
     # `consumptione_estimate` as an array
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         consumption_estimate=np.ones(num_timesteps),
@@ -120,7 +120,7 @@ Here are examples of each method in code, assuming that tariff data has already 
     )
 
     # `consumptione_estimate` as a float or int
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         consumption_estimate=sum(np.ones(num_timesteps) * 100),
@@ -299,7 +299,7 @@ For example, to change "gas" to "ng" in all the variable names:
     # this is just a CVXPY variable, but a user would provide constraints to the optimization problem
     consumption_data_dict = {"electric": cp.Variable(num_timesteps), "gas": cp.Variable(num_timesteps)}
 
-    total_monthly_bill, _ = costs.calculate_costs(
+    total_monthly_bill, _ = costs.calculate_cost(
         charge_dict,
         consumption_data_dict,
         varstr_alias_func=custom_varstr_alias_func,
