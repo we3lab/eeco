@@ -46,6 +46,7 @@ Welcome to the Electric Emissions & Cost Optimizer (EECO) documentation!
    metrics
    units
    utils
+   visualization
 
 Indices and tables
 ==================
