@@ -5022,13 +5022,13 @@ def test_individual_charge(charge_list, expected_result):
             np.datetime64("2024-07-10"),
             [np.datetime64("2024-07-10")],
             {
-                "electric_demand_peak_20240710_20240731_100": {
+                "electric_demand_peak_20240710_20240731_0": {
                     "demand": 5.0,
                     "cost": 5.0,
                 }
             },
             {
-                "electric_demand_peak_20240710_20240731_100": {
+                "electric_demand_peak_20240710_20240731_0": {
                     "demand": 3.0,
                     "cost": 3.0,
                 }
@@ -5039,13 +5039,13 @@ def test_individual_charge(charge_list, expected_result):
             np.datetime64("2024-07-11"),
             [np.datetime64("2024-07-10")],
             {
-                "electric_demand_peak_20240710_20240731_100": {
+                "electric_demand_peak_20240710_20240731_0": {
                     "demand": 2.0,
                     "cost": 2.0,
                 }
             },
             {
-                "electric_demand_peak_20240710_20240731_100": {
+                "electric_demand_peak_20240710_20240731_0": {
                     "demand": 3.0,
                     "cost": 3.0,
                 }
@@ -5056,13 +5056,74 @@ def test_individual_charge(charge_list, expected_result):
 @pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
 def test_get_prev_demand_dict(start_dt, billing_period_starts, prev_dict, expected):
     charge_dict = {
-        "electric_demand_peak_20240710_20240731_100": np.ones(3),
+        "electric_demand_peak_20240710_20240731_0": np.ones(3),
     }
     usage_data = np.array([1.0, 2.0, 3.0])
     result = costs.get_prev_demand_dict(
         charge_dict, usage_data, start_dt, billing_period_starts, prev_dict
     )
     assert result == expected
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+def test_daily_demand_charges_follow_calendar_days():
+    rate_data = pd.DataFrame(
+        {
+            "utility": ["electric"],
+            "type": ["demand"],
+            "name": ["all-day"],
+            "assessed": ["daily"],
+            "month_start": [1],
+            "month_end": [12],
+            "weekday_start": [0],
+            "weekday_end": [6],
+            "hour_start": [0],
+            "hour_end": [24],
+            "basic_charge_limit (metric)": [0],
+            "charge (metric)": [5],
+        }
+    )
+    charge_dict = costs.get_charge_dict(
+        np.datetime64("2024-07-10T12"),
+        np.datetime64("2024-07-12T12"),
+        rate_data,
+        resolution="1h",
+    )
+    hours = {
+        key.split("_")[3]: list(np.flatnonzero(array))
+        for key, array in charge_dict.items()
+    }
+    assert hours == {
+        "20240710": list(range(12)),
+        "20240711": list(range(12, 36)),
+        "20240712": list(range(36, 48)),
+    }
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+@pytest.mark.parametrize(
+    "assessed, expected_cost",
+    [("monthly", 400), ("daily", 300)],  # only daily resets at midnight
+)
+def test_tiered_demand_after_an_earlier_peak(assessed, expected_cost):
+    """New cost is the bill at the new peak less the bill at the old one."""
+    start_dt = np.datetime64("2024-07-11")
+    key = f"electric_demand-{assessed}_all-day_20240711_20240711_"
+    charge_dict = {key + "0": np.full(24, 10.0), key + "50": np.full(24, 20.0)}
+    prev = costs.get_prev_demand_dict(
+        charge_dict, np.full(24, 100.0), start_dt, [start_dt]
+    )
+    # a low-demand window at midnight, outside the start of the billing period
+    prev = costs.get_prev_demand_dict(
+        charge_dict, np.full(24, 60.0), start_dt, [], prev
+    )
+    cost, _ = costs.calculate_cost(
+        charge_dict,
+        {"electric": np.full(24, 120.0 if assessed == "monthly" else 75.0)},
+        resolution="1h",
+        prev_demand_dict=prev,
+    )
+    assert cost == pytest.approx(expected_cost)
 
 
 @pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")

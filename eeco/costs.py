@@ -425,14 +425,15 @@ def get_charge_dict(
                         # which we should brainstorm how to remove
                         elif charge_type == DEMAND:
                             if assessed == DAILY:
-                                for day in range((end - start).days + 1):
-                                    new_start = start + dt.timedelta(days=day)
-                                    new_end = new_start + dt.timedelta(days=1)
+                                # calendar days, even if start isn't midnight
+                                for new_start in pd.date_range(
+                                    start.normalize(), new_end, inclusive="left"
+                                ):
                                     charge_array = create_charge_array(
                                         charge,
                                         datetime,
                                         new_start,
-                                        new_end,
+                                        new_start + dt.timedelta(days=1),
                                         utility=utility,
                                     )
                                     key_str = default_varstr_alias_func(
@@ -634,23 +635,27 @@ def get_prev_demand_dict(
     -------
     dict
         Mapping of charge key to {"demand": running peak demand,
-        "cost": running max of usage * charge}
+        "cost": running max of usage within the tier * charge}
     """
     prev_dict = dict(prev_dict or {})
     usage_data = np.asarray(usage_data, dtype=float)
     for charge_name, charge_array in charge_dict.items():
         entry = prev_dict.get(charge_name) or {DEMAND: 0.0, COST: 0.0}
         if start_dt in billing_period_starts or (
-            get_charge_array_duration(charge_name) == 1
-            and pd.Timestamp(start_dt).hour == 0
+            DAILY in charge_name.split("_")[1] and pd.Timestamp(start_dt).hour == 0
         ):
             entry = {DEMAND: 0.0, COST: 0.0}
         charge_array = np.asarray(charge_array, dtype=float)
         active = get_charge_window(charge_array)
         window_demand = float(np.max(usage_data[active])) if active else 0.0
+        # only the demand between this tier's limit and the next is billed here
+        key_substr, limit = charge_name.rsplit("_", 1)
+        limit = float(limit)
+        next_limit = get_next_limit(key_substr, limit, charge_dict.keys())
+        tier_usage = np.clip(usage_data, limit, next_limit) - limit
         prev_dict[charge_name] = {
             DEMAND: max(entry[DEMAND], window_demand),
-            COST: max(entry[COST], float(np.max(usage_data * charge_array))),
+            COST: max(entry[COST], float(np.max(tier_usage * charge_array))),
         }
     return prev_dict
 
