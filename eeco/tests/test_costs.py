@@ -5066,6 +5066,276 @@ def test_get_prev_demand_dict(start_dt, billing_period_starts, prev_dict, expect
 
 
 @pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+@pytest.mark.parametrize("backend", ["numpy", "cvxpy", "pyomo"])
+@pytest.mark.parametrize("effective_dates", [False, True])
+def test_billing_period_starts(backend, effective_dates):
+    """Peaks carry over within irregular billing periods and restart between them."""
+    rate_data = pd.DataFrame(
+        {
+            "utility": ["electric"],
+            "type": ["demand"],
+            "name": ["all-day"],
+            "month_start": [1],
+            "month_end": [12],
+            "weekday_start": [0],
+            "weekday_end": [6],
+            "hour_start": [0],
+            "hour_end": [24],
+            "basic_charge_limit (metric)": [0],
+            "charge (metric)": [10],
+        }
+    )
+    if effective_dates:
+        rate_data["effective_start_date"] = "2024-01-01"
+        rate_data["effective_end_date"] = "2024-12-31"
+    starts = ["2024-07-03", "2024-08-05", "2024-09-04", "2024-10-03"]
+
+    def charges(start, end):
+        return costs.get_charge_dict(
+            np.datetime64(start), np.datetime64(end), rate_data, "1h", starts
+        )
+
+    first = charges("2024-08-03", "2024-08-04")
+    second = charges("2024-08-04", "2024-08-06")
+    assert (
+        list(first)
+        == list(second)
+        == [
+            "electric_demand-monthly_all-day_20240703_20240804_0",
+            "electric_demand-monthly_all-day_20240805_20240903_0",
+            "electric_demand-monthly_all-day_20240904_20241002_0",
+        ]
+    )
+    prev = costs.get_prev_demand_dict(
+        first, np.full(24, 90.0), np.datetime64("2024-08-03"), []
+    )
+    usage = np.repeat([100.0, 80.0], 24)
+    data, model = usage, None
+    if backend == "cvxpy":
+        data = cp.Variable(48)
+    elif backend == "pyomo":
+        model = pyo.ConcreteModel()
+        model.t = pyo.RangeSet(0, 47)
+        model.power = pyo.Var(model.t, initialize=lambda m, t: usage[t])
+        model.fixed = pyo.Constraint(model.t, rule=lambda m, t: m.power[t] == usage[t])
+        data = model.power
+    cost, model = costs.calculate_cost(
+        second,
+        {"electric": data},
+        resolution="1h",
+        prev_demand_dict=prev,
+        consumption_estimate=float(usage.sum()),
+        model=model,
+    )
+    if backend == "cvxpy":
+        cp.Problem(cp.Minimize(cost), [data == usage]).solve()
+        cost = cost.value
+    elif backend == "pyomo":
+        model.objective = pyo.Objective(expr=cost)
+        pyo.SolverFactory("ipopt").solve(model)
+        cost = pyo.value(cost)
+    # 90 to 100 kW in the first period, then a new 80 kW peak in the second
+    assert cost == pytest.approx(100 + 800, abs=1e-2)
+
+    with pytest.raises(ValueError, match="must cover the horizon"):
+        charges("2024-10-02", "2024-10-04")
+
+
+BILLING_STARTS = ["2024-07-03", "2024-08-05", "2024-09-04"]
+
+
+def _tiered_rates(**columns):
+    """All-day electric energy charge of $0.10, then $0.20 above 1000 kWh"""
+    return pd.DataFrame(
+        {
+            "utility": "electric",
+            "type": "energy",
+            "name": "all-day",
+            "month_start": 1,
+            "month_end": 12,
+            "weekday_start": 0,
+            "weekday_end": 6,
+            "hour_start": 0,
+            "hour_end": 24,
+            "basic_charge_limit (metric)": [0, 1000],
+            "charge (metric)": [0.1, 0.2],
+            **columns,
+        }
+    )
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+@pytest.mark.parametrize("backend", ["numpy", "cvxpy", "pyomo", "itemized"])
+def test_energy_tiers_restart_each_billing_period(backend):
+    start_dt = np.datetime64("2024-08-04")
+    charge_dict = costs.get_charge_dict(
+        start_dt, np.datetime64("2024-08-06"), _tiered_rates(), "1h", BILLING_STARTS
+    )
+    prev = {key: 900 if "_20240703_" in key else 0 for key in charge_dict}
+    usage = np.full(48, 50.0)
+    kwargs = {
+        "resolution": "1h",
+        "prev_consumption_dict": prev,
+        "consumption_estimate": float(usage.sum()),
+    }
+    if backend == "numpy":
+        cost, _ = costs.calculate_cost(charge_dict, {"electric": usage}, **kwargs)
+    elif backend == "itemized":
+        result, _ = costs.calculate_itemized_cost(
+            charge_dict, {"electric": usage}, decomposition_type=None, **kwargs
+        )
+        cost = result["electric"]["energy"]
+    elif backend == "cvxpy":
+        power = cp.Variable(48)
+        cost, _ = costs.calculate_cost(charge_dict, {"electric": power}, **kwargs)
+        cp.Problem(cp.Minimize(cost), [power == usage]).solve()
+        cost = cost.value
+    else:
+        model = pyo.ConcreteModel()
+        model.t = pyo.RangeSet(0, 47)
+        model.power = pyo.Var(model.t, initialize=50.0)
+        model.fixed = pyo.Constraint(model.t, rule=lambda m, t: m.power[t] == 50)
+        model = costs.build_pyomo_costing(
+            charge_dict, {"electric": model.power}, model, **kwargs
+        )
+        pyo.SolverFactory("ipopt").solve(model)
+        cost = pyo.value(model.objective)
+    # Aug 4: 100 kWh at $0.10, 1100 at $0.20. Aug 5: 1000 at $0.10, 200 at $0.20
+    assert cost == pytest.approx(230 + 140, abs=1e-2)
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        # 600 kWh before noon counts towards the tier: 400 at $0.10, 200 at $0.20
+        ({"hour_start": 12}, 80),
+        # the tariff starts on the second day, after 1200 kWh: 1200 at $0.20
+        (
+            {
+                "effective_start_date": "2024-08-06",
+                "effective_end_date": "2024-12-31",
+            },
+            240,
+        ),
+    ],
+)
+def test_energy_tiers_count_whole_billing_period(columns, expected):
+    start_dt = np.datetime64("2024-08-05")
+    days = 2 if "effective_start_date" in columns else 1
+    charge_dict = costs.get_charge_dict(
+        start_dt,
+        start_dt + np.timedelta64(days, "D"),
+        _tiered_rates(**columns),
+        "1h",
+        BILLING_STARTS,
+    )
+    cost, _ = costs.calculate_cost(
+        charge_dict,
+        {"electric": np.full(24 * days, 50.0)},
+        resolution="1h",
+    )
+    assert cost == pytest.approx(expected)
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+def test_moving_horizon_matches_full_bill():
+    """Two-day windows over two billing periods add up to the bill in one go."""
+    demand = _tiered_rates(type="demand", **{"charge (metric)": [5.0, 8.0]})
+    demand["basic_charge_limit (metric)"] = [0, 60]
+    daily = _tiered_rates(type="demand", name="daily", assessed="daily").iloc[:1]
+    rate_data = pd.concat([_tiered_rates(), demand, daily], ignore_index=True)
+    start_dt = pd.Timestamp("2024-07-03")
+    n_days = 62  # an even number, so a window crosses Aug 5
+    usage = np.random.default_rng(0).uniform(0, 100, n_days * 24)
+
+    def cost(day, days, **prev):
+        start = start_dt + pd.Timedelta(days=day)
+        charge_dict = costs.get_charge_dict(
+            start, start + pd.Timedelta(days=days), rate_data, "1h", BILLING_STARTS
+        )
+        window = usage[day * 24 : (day + days) * 24]
+        total, _ = costs.calculate_cost(
+            charge_dict,
+            {"electric": window},
+            resolution="1h",
+            **prev,
+        )
+        return total, charge_dict, window
+
+    prev_demand = prev_consumption = None
+    total = 0
+    for day in range(0, n_days, 2):
+        new_cost, charge_dict, window = cost(
+            day,
+            2,
+            prev_demand_dict=prev_demand,
+            prev_consumption_dict=prev_consumption,
+        )
+        total += new_cost
+        prev_demand = costs.get_prev_demand_dict(
+            charge_dict, window, prev_dict=prev_demand
+        )
+        prev_consumption = costs.get_prev_consumption_dict(
+            charge_dict,
+            {"electric": window},
+            "1h",
+            prev_consumption,
+        )
+    assert total == pytest.approx(cost(0, n_days)[0])
+    # each period only holds its own consumption
+    split = 33 * 24
+    for key, consumption in prev_consumption.items():
+        part = usage[:split] if "_20240703_" in key else usage[split:]
+        assert consumption == pytest.approx(part.sum())
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+def test_missing_prev_demand():
+    """Only a daily charge may be new; a missing monthly charge is a mismatch."""
+    usage = {"electric": np.full(24, 50.0)}
+    key = "electric_demand-{}_all-day_20240805_20240805_0"
+    cost, _ = costs.calculate_cost(
+        {key.format("daily"): np.full(24, 5.0)},
+        usage,
+        resolution="1h",
+        prev_demand_dict={},
+    )
+    assert cost == pytest.approx(250)
+    with pytest.raises(KeyError):
+        costs.calculate_cost(
+            {key.format("monthly"): np.full(24, 5.0)},
+            usage,
+            resolution="1h",
+            prev_demand_dict={},
+        )
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
+def test_charge_dict_copy_keeps_billing_periods():
+    charge_dict = costs.get_charge_dict(
+        np.datetime64("2024-08-04"),
+        np.datetime64("2024-08-06"),
+        _tiered_rates().iloc[1:],
+        "1h",
+        BILLING_STARTS,
+    )
+    copied = charge_dict.copy()
+    assert copied == charge_dict
+    assert copied.start_dt == charge_dict.start_dt
+    assert copied.billing_period_starts == charge_dict.billing_period_starts
+    # itemizing by key keeps them too: 200 kWh over the limit in each period
+    result, _ = costs.calculate_itemized_cost(
+        copied,
+        {"electric": np.full(48, 50.0)},
+        resolution="1h",
+        decomposition_type=None,
+        by_charge_key=True,
+    )
+    assert list(result["total"].values()) == pytest.approx([40, 40])
+
+
+@pytest.mark.skipif(skip_all_tests, reason="Exclude all tests")
 def test_daily_demand_charges_follow_calendar_days():
     rate_data = pd.DataFrame(
         {
