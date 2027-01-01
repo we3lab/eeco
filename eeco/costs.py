@@ -293,11 +293,28 @@ def get_billing_period_scale_factor(start_dt, end_dt):
     return scale_factor
 
 
+class ChargeDict(dict):
+    """Dictionary of charge arrays that remembers its horizon and billing periods.
+
+    Building a new dictionary from it, e.g. `{**charge_dict}`, gives a plain `dict`
+    without them.
+    """
+
+    def __init__(self, charges=(), start_dt=None, billing_period_starts=None):
+        super().__init__(charges)
+        self.start_dt = start_dt
+        self.billing_period_starts = billing_period_starts
+
+    def copy(self):
+        return ChargeDict(self, self.start_dt, self.billing_period_starts)
+
+
 def get_charge_dict(
     start_dt,
     end_dt,
     rate_data,
     resolution="15m",
+    billing_period_starts=None,
 ):
     """Creates a dictionary where the values are charge arrays and keys are of the form
     `{utility}_{type}_{name}_{start_date}_{end_date}_{limit}`
@@ -320,16 +337,42 @@ def get_charge_dict(
     resolution : str
         granularity of each timestep in string form with default value of "15m"
 
+    billing_period_starts : list of datetime-like, optional
+        Start date of each billing period, ending with the start of the period after
+        the last one, e.g. the meter read dates on the bills. Energy charges, and
+        demand charges not assessed daily, are split into one charge per period,
+        whose keys are the same for every horizon so long as the same list is used.
+        By default, the charges are not split.
+
+    Raises
+    ------
+    ValueError
+        When `billing_period_starts` does not cover the whole horizon
+
     Returns
     -------
-    dict
-        dictionary of charge arrays
+    ChargeDict
+        dictionary of charge arrays, which also holds `start_dt` and
+        `billing_period_starts` for the costing functions
     """
-    charge_dict = {}
-
     # datetime.datetime and numpy.datetime64 inputs follow pandas code path
     start_dt = pd.Timestamp(start_dt)
     end_dt = pd.Timestamp(end_dt)
+
+    period_starts = None
+    if billing_period_starts is not None:
+        period_starts = sorted(pd.Timestamp(day) for day in billing_period_starts)
+        if (
+            not period_starts
+            or period_starts[0] > start_dt
+            or period_starts[-1] < end_dt
+        ):
+            raise ValueError(
+                "billing_period_starts must cover the horizon from "
+                f"{start_dt} to {end_dt}, including the start of the next period"
+            )
+
+    charge_dict = ChargeDict({}, start_dt, period_starts)
 
     # Get the number of timesteps in a day (according to charge resolution)
     ntsteps, datetime = get_timesteps(start_dt, end_dt, resolution)
@@ -347,7 +390,9 @@ def get_charge_dict(
             try:
                 effective_starts = pd.to_datetime(charges[EFFECTIVE_START_DATE])
                 effective_ends = pd.to_datetime(charges[EFFECTIVE_END_DATE])
+                has_effective_dates = True
             except KeyError:
+                has_effective_dates = False
                 # repeat start datetime for every charge
                 effective_starts = pd.Series([start_dt]).repeat(len(charges))
                 effective_ends = pd.Series([end_dt - dt.timedelta(days=1)]).repeat(
@@ -363,6 +408,18 @@ def get_charge_dict(
             for start, end in starts_ends:
                 # effective_end_date is meant to be inclusive, so add a day
                 new_end = end + dt.timedelta(days=1)
+                periods = [(start, new_end)]
+                if billing_period_starts is not None and charge_type in [
+                    ENERGY,
+                    DEMAND,
+                ]:
+                    periods = list(zip(period_starts, period_starts[1:]))
+                    if has_effective_dates:
+                        periods = [
+                            (max(first, start), min(last, new_end))
+                            for first, last in periods
+                            if first < new_end and last > start
+                        ]
                 effective_charges = charges.loc[
                     (effective_starts == start).values & (effective_ends == end).values,
                     :,
@@ -423,55 +480,50 @@ def get_charge_dict(
                             add_to_charge_array(charge_dict, key_str, charge_array)
                         # TODO: implicit dependency on `default_varstr_alias_func`
                         # which we should brainstorm how to remove
-                        elif charge_type == DEMAND:
-                            if assessed == DAILY:
-                                for day in range((end - start).days + 1):
-                                    new_start = start + dt.timedelta(days=day)
-                                    new_end = new_start + dt.timedelta(days=1)
-                                    charge_array = create_charge_array(
-                                        charge,
-                                        datetime,
-                                        new_start,
-                                        new_end,
-                                        utility=utility,
-                                    )
-                                    key_str = default_varstr_alias_func(
-                                        utility,
-                                        charge_type + "-" + assessed,
-                                        name,
-                                        new_start.strftime("%Y%m%d"),
-                                        new_start.strftime("%Y%m%d"),
-                                        str(int(limit)),
-                                    )
-                                    add_to_charge_array(
-                                        charge_dict, key_str, charge_array
-                                    )
-                            else:
+                        elif charge_type == DEMAND and assessed == DAILY:
+                            # calendar days, even if start isn't midnight
+                            for new_start in pd.date_range(
+                                start.normalize(), new_end, inclusive="left"
+                            ):
                                 charge_array = create_charge_array(
-                                    charge, datetime, start, new_end, utility=utility
+                                    charge,
+                                    datetime,
+                                    new_start,
+                                    new_start + dt.timedelta(days=1),
+                                    utility=utility,
                                 )
                                 key_str = default_varstr_alias_func(
                                     utility,
                                     charge_type + "-" + assessed,
                                     name,
-                                    start.strftime("%Y%m%d"),
-                                    end.strftime("%Y%m%d"),
+                                    new_start.strftime("%Y%m%d"),
+                                    new_start.strftime("%Y%m%d"),
                                     str(int(limit)),
                                 )
                                 add_to_charge_array(charge_dict, key_str, charge_array)
                         else:
-                            charge_array = create_charge_array(
-                                charge, datetime, start, new_end, utility=utility
-                            )
-                            key_str = default_varstr_alias_func(
-                                utility,
-                                charge_type,
-                                name,
-                                start.strftime("%Y%m%d"),
-                                end.strftime("%Y%m%d"),
-                                str(int(limit)),
-                            )
-                            add_to_charge_array(charge_dict, key_str, charge_array)
+                            full_charge_type = charge_type
+                            if charge_type == DEMAND:
+                                full_charge_type += "-" + assessed
+                            for new_start, period_end in periods:
+                                charge_array = create_charge_array(
+                                    charge,
+                                    datetime,
+                                    new_start,
+                                    period_end,
+                                    utility=utility,
+                                )
+                                key_str = default_varstr_alias_func(
+                                    utility,
+                                    full_charge_type,
+                                    name,
+                                    new_start.strftime("%Y%m%d"),
+                                    (period_end - dt.timedelta(days=1)).strftime(
+                                        "%Y%m%d"
+                                    ),
+                                    str(int(limit)),
+                                )
+                                add_to_charge_array(charge_dict, key_str, charge_array)
 
     return charge_dict
 
@@ -604,8 +656,8 @@ def get_charge_window(charge_array, model=None):
 def get_prev_demand_dict(
     charge_dict,
     usage_data,
-    start_dt,
-    billing_period_starts,
+    start_dt=None,
+    billing_period_starts=None,
     prev_dict=None,
 ):
     """Compute a new or updated previous max demand charge dict for use in costing.
@@ -621,11 +673,13 @@ def get_prev_demand_dict(
     usage_data : numpy.ndarray
         Array of consumption values for the current timestep window.
 
-    start_dt : datetime-like (see :func:`get_timesteps`)
+    start_dt : datetime-like (see :func:`get_timesteps`), optional
         Start datetime of the current optimization window.
+        Defaults to the one `charge_dict` was created with.
 
-    billing_period_starts : list
+    billing_period_starts : list, optional
         List of datetimes marking the start of each billing period.
+        Defaults to the one `charge_dict` was created with.
 
     prev_dict : dict, optional
         Existing previous-max dict to update. Defaults to empty dict.
@@ -634,24 +688,117 @@ def get_prev_demand_dict(
     -------
     dict
         Mapping of charge key to {"demand": running peak demand,
-        "cost": running max of usage * charge}
+        "cost": running max of usage within the tier * charge}
     """
+    if start_dt is None:
+        start_dt = charge_dict.start_dt
+    if billing_period_starts is None:
+        billing_period_starts = charge_dict.billing_period_starts
     prev_dict = dict(prev_dict or {})
     usage_data = np.asarray(usage_data, dtype=float)
     for charge_name, charge_array in charge_dict.items():
         entry = prev_dict.get(charge_name) or {DEMAND: 0.0, COST: 0.0}
         if start_dt in billing_period_starts or (
-            get_charge_array_duration(charge_name) == 1
-            and pd.Timestamp(start_dt).hour == 0
+            DAILY in charge_name.split("_")[1] and pd.Timestamp(start_dt).hour == 0
         ):
             entry = {DEMAND: 0.0, COST: 0.0}
         charge_array = np.asarray(charge_array, dtype=float)
         active = get_charge_window(charge_array)
         window_demand = float(np.max(usage_data[active])) if active else 0.0
+        # only the demand between this tier's limit and the next is billed here
+        key_substr, limit = charge_name.rsplit("_", 1)
+        limit = float(limit)
+        next_limit = get_next_limit(key_substr, limit, charge_dict.keys())
+        tier_usage = np.clip(usage_data, limit, next_limit) - limit
         prev_dict[charge_name] = {
             DEMAND: max(entry[DEMAND], window_demand),
-            COST: max(entry[COST], float(np.max(usage_data * charge_array))),
+            COST: max(entry[COST], float(np.max(tier_usage * charge_array))),
         }
+    return prev_dict
+
+
+def get_billing_period_mask(charge_dict, key, n_steps, resolution="15m"):
+    """Finds the timesteps in the billing period that a charge belongs to.
+
+    This is the whole billing period, even if the charge is only in effect for part
+    of it, since consumption from the whole period counts towards tiered charges.
+
+    Parameters
+    ----------
+    charge_dict : dict
+        Charge arrays from :func:`get_charge_dict`
+
+    key : str
+        Key of the charge in `charge_dict`
+
+    n_steps : int
+        Number of timesteps in the horizon
+
+    resolution : str
+        granularity of each timestep in string form with default value of "15m"
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean array, True for timesteps in the billing period. All True if
+        `charge_dict` has no billing periods.
+    """
+    in_period = np.ones(n_steps, dtype=bool)
+    period_starts = getattr(charge_dict, "billing_period_starts", None)
+    if period_starts is None:
+        return in_period
+
+    charge_start = pd.Timestamp(parse_charge_key(key)[3])
+    timesteps = pd.date_range(
+        charge_dict.start_dt,
+        periods=n_steps,
+        freq=pd.Timedelta(minutes=ut.get_freq_binsize_minutes(resolution)),
+    )
+    for first, last in zip(period_starts, period_starts[1:]):
+        # keys only hold the date
+        if first.normalize() <= charge_start < last.normalize():
+            in_period = np.asarray((timesteps >= first) & (timesteps < last))
+    return in_period
+
+
+def get_prev_consumption_dict(
+    charge_dict, usage_data_dict, resolution="15m", prev_dict=None
+):
+    """Compute a new or updated previous consumption dict for use in costing.
+
+    Adds the consumption in each billing period to the energy charges of that period.
+
+    Parameters
+    ----------
+    charge_dict : dict
+        Charge arrays from :func:`get_charge_dict` for the current window
+
+    usage_data_dict : dict
+        Imported electricity (kW) and gas (cubic meters / hour) in the current
+        window as numpy arrays, with keys "electric" and "gas"
+
+    resolution : str
+        granularity of each timestep in string form with default value of "15m"
+
+    prev_dict : dict, optional
+        Existing previous consumption dict to update. Defaults to empty dict.
+
+    Returns
+    -------
+    dict
+        Mapping of energy charge key to consumption in kWh or cubic meters
+    """
+    prev_dict = dict(prev_dict or {})
+    n_per_hour = int(60 / ut.get_freq_binsize_minutes(resolution))
+    for key in charge_dict:
+        utility, charge_type = parse_charge_key(key)[:2]
+        if charge_type != ENERGY:
+            continue
+        usage = np.asarray(usage_data_dict[utility], dtype=float)
+        in_period = get_billing_period_mask(charge_dict, key, len(usage), resolution)
+        prev_dict[key] = (
+            prev_dict.get(key, 0.0) + float(usage[in_period].sum()) / n_per_hour
+        )
     return prev_dict
 
 
@@ -972,6 +1119,7 @@ def calculate_energy_cost(
     consumption_estimate=0,
     model=None,
     varstr="",
+    in_period=None,
 ):
     """Calculates the cost of given energy charges for the given billing rate
     structure, utility, and consumption information.
@@ -1015,6 +1163,10 @@ def calculate_energy_cost(
     varstr : str
         Name of the variable to be created if using a Pyomo `model`
 
+    in_period : numpy.ndarray, optional
+        Boolean array of the timesteps whose consumption counts towards `limit`
+        (see :func:`get_billing_period_mask`). Default is None, meaning all of them.
+
     Raises
     ------
     ValueError
@@ -1048,6 +1200,8 @@ def calculate_energy_cost(
         # within the current tier of charge limits
         within_limit_flag = energy >= float(limit) and energy < float(next_limit)
         for i in range(n_steps):
+            if in_period is not None and not in_period[i]:
+                continue
             energy += consumption_data[i] / n_per_hour
             # only add to charges if already within correct charge limits
             if within_limit_flag:
@@ -1111,6 +1265,8 @@ def calculate_energy_cost(
                         f"{consumption_estimate.shape}."
                     )
 
+            if in_period is not None:
+                consumption_estimate = consumption_estimate * in_period
             cumulative_consumption = np.cumsum(consumption_estimate) + prev_consumption
             total_consumption = cumulative_consumption[-1]
 
@@ -1717,7 +1873,11 @@ def calculate_cost(
         effective_scale_factor = demand_scale_factor if assessed is MONTHLY else 1
 
         if charge_type == DEMAND:
-            if prev_demand_dict is not None:
+            if prev_demand_dict is not None and not (
+                # a new day has no previous demand yet
+                assessed == DAILY
+                and key not in prev_demand_dict
+            ):
                 prev_demand = prev_demand_dict[key][DEMAND]
                 prev_demand_cost = prev_demand_dict[key][COST]
             else:
@@ -1782,6 +1942,9 @@ def calculate_cost(
                 consumption_estimate=energy_consumption_estimate,
                 model=model,
                 varstr=varstr,
+                in_period=get_billing_period_mask(
+                    charge_dict, key, len(charge_array), resolution
+                ),
             )
             cost += new_cost
         elif charge_type == EXPORT:
@@ -2141,7 +2304,13 @@ def calculate_itemized_cost(
                 results_dict[utility][charge_type] = {}
 
             for charge_key, charges in charge_items:
-                charge_input = charges if charge_key is None else {charge_key: charges}
+                charge_input = charges
+                if charge_key is not None:
+                    charge_input = ChargeDict(
+                        {charge_key: charges},
+                        getattr(charge_dict, "start_dt", None),
+                        getattr(charge_dict, "billing_period_starts", None),
+                    )
                 cost, _ = calculate_cost(
                     charge_input,
                     consumption_data_dict,

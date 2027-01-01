@@ -68,6 +68,41 @@ For example, using `billing_pge.csv`:
         consumption_estimate=consumption_estimate
     )
 
+To carry demand peaks and tiered energy usage from one horizon to the next, give `costs.get_charge_dict` the start date of each billing period,
+ending with the start of the period after the last one. Billing periods can have any length, so use the dates on the bills:
+
+.. code-block:: python
+
+    billing_period_starts = [
+        np.datetime64("2024-07-03"), np.datetime64("2024-08-05"), np.datetime64("2024-09-04")
+    ]
+    charge_dict = costs.get_charge_dict(
+        start_dt, end_dt, billing_data, billing_period_starts=billing_period_starts
+    )
+
+    total_cost, _ = costs.calculate_cost(
+        charge_dict,
+        consumption_data_dict,
+        prev_demand_dict=prev_demand_dict,
+        prev_consumption_dict=prev_consumption_dict,
+        consumption_estimate=consumption_estimate,
+    )
+
+    # after each horizon, record the peaks and consumption from the actual usage
+    prev_demand_dict = costs.get_prev_demand_dict(
+        charge_dict, electric_usage, prev_dict=prev_demand_dict
+    )
+    prev_consumption_dict = costs.get_prev_consumption_dict(
+        charge_dict,
+        {"electric": electric_usage, "gas": gas_usage},
+        prev_dict=prev_consumption_dict,
+    )
+
+`charge_dict` remembers the billing periods, so they are only given once. Building a new dictionary from it,
+e.g. `{**charge_dict}`, loses them; use `charge_dict.copy()` instead.
+For the first horizon, leave both dictionaries as `None`.
+Use the same list for every horizon so that the charge keys do not change. Demand charges assessed daily are not affected.
+
 .. _consumption-est:
 
 How to Use `consumption_estimate`
